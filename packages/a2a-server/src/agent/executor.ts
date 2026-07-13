@@ -19,6 +19,7 @@ import {
   type Config,
   checkPathTrust,
   isHeadlessMode,
+  resolveToRealPath,
 } from '@google/gemini-cli-core';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -38,7 +39,6 @@ import {
   loadEnvironment,
   setTargetDir,
   envStorage,
-  cwdSymbol,
   type TaskEnv,
 } from '../config/config.js';
 import { loadSettings } from '../config/settings.js';
@@ -51,7 +51,7 @@ async function validateWorkspacePath(workspacePath?: string): Promise<string> {
   if (!workspacePath) {
     return process.cwd();
   }
-  return workspacePath;
+  return resolveToRealPath(workspacePath);
 }
 
 /**
@@ -101,12 +101,11 @@ export class CoderAgentExecutor implements AgentExecutor {
   private tasks: Map<string, TaskWrapper> = new Map();
   // Track tasks with an active execution loop.
   private executingTasks = new Set<string>();
-  private initializingTasks = new Set<string>();
-  private initializationPromises = new Map<
-    string,
-    Promise<TaskWrapper | undefined>
-  >();
   private activeAbortControllers = new Map<string, Set<AbortController>>();
+  // Track tasks currently initializing to prevent race conditions.
+  private initializingTasks = new Set<string>();
+  private initializationPromises = new Map<string, Promise<TaskWrapper>>();
+  // Track explicitly canceled task IDs to handle cancellation during initialization.
   private explicitlyCanceledTasks = new Set<string>();
 
   constructor(private taskStore?: TaskStore) {}
@@ -141,7 +140,6 @@ export class CoderAgentExecutor implements AgentExecutor {
     });
 
     const envVars: TaskEnv = {};
-    envVars[cwdSymbol] = workspaceRoot;
 
     return envStorage.run(envVars, async () => {
       Object.assign(
@@ -281,7 +279,51 @@ export class CoderAgentExecutor implements AgentExecutor {
     logger.info(
       `[CoderAgentExecutor] Received cancel request for task ${taskId}`,
     );
-    this.explicitlyCanceledTasks.add(taskId);
+
+    const abortControllers = this.activeAbortControllers.get(taskId);
+    if (abortControllers && abortControllers.size > 0) {
+      this.explicitlyCanceledTasks.add(taskId);
+      logger.info(
+        `[CoderAgentExecutor] Aborting ${abortControllers.size} active execution loop(s) for task ${taskId}.`,
+      );
+      // Abort first to ensure loops are stopped.
+      for (const controller of Array.from(abortControllers)) {
+        controller.abort();
+      }
+
+      // Then, attempt to update state and persist.
+      const wrapper = this.tasks.get(taskId);
+      if (wrapper) {
+        const { task } = wrapper;
+        task.cancelPendingTools('Task canceled by user request.');
+        task.setTaskStateAndPublishUpdate(
+          'canceled',
+          { kind: CoderAgentEvent.StateChangeEvent },
+          'Task canceled by user request.',
+          undefined,
+          true,
+        );
+        try {
+          await this.taskStore?.save(wrapper.toSDKTask());
+          logger.info(
+            `[CoderAgentExecutor] Task ${taskId} state CANCELED saved during active abort.`,
+          );
+        } catch (saveError) {
+          logger.error(
+            `[CoderAgentExecutor] Failed to save task ${taskId} state during active abort:`,
+            saveError,
+          );
+        }
+        this.cleanupAndEvictTask(taskId);
+      }
+      return;
+    }
+
+    // If there is no active execution loop, the task is idle.
+    // We can clean it up directly.
+    logger.info(
+      `[CoderAgentExecutor] No active execution for task ${taskId}. Cleaning up directly.`,
+    );
     const wrapper = this.tasks.get(taskId);
 
     if (!wrapper) {
@@ -359,6 +401,7 @@ export class CoderAgentExecutor implements AgentExecutor {
       await this.taskStore?.save(wrapper.toSDKTask());
       logger.info(`[CoderAgentExecutor] Task ${taskId} state CANCELED saved.`);
 
+      // Cleanup listener subscriptions to avoid memory leaks.
       this.cleanupAndEvictTask(taskId);
     } catch (error) {
       const errorMessage =
