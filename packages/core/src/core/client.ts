@@ -93,6 +93,8 @@ type BeforeAgentHookReturn =
 export class GeminiClient {
   private chat?: GeminiChat;
   private sessionTurnCount = 0;
+  private promptTurnCount = 0;
+  private initialPromptTurns: number | undefined = undefined;
 
   private readonly loopDetector: LoopDetectionService;
   private readonly compressionService: ChatCompressionService;
@@ -750,7 +752,7 @@ export class GeminiClient {
       return turn;
     } else if (loopResult.count === 1) {
       if (boundedTurns <= 1) {
-        yield { type: GeminiEventType.MaxSessionTurns };
+        yield { type: GeminiEventType.MaxPromptTurns };
         return turn;
       }
       return yield* this._recoverFromLoop(
@@ -817,7 +819,7 @@ export class GeminiClient {
         break;
       } else if (loopResult.count === 1) {
         if (boundedTurns <= 1) {
-          yield { type: GeminiEventType.MaxSessionTurns };
+          yield { type: GeminiEventType.MaxPromptTurns };
           loopDetectedAbort = true;
           break;
         }
@@ -925,6 +927,26 @@ export class GeminiClient {
       this.hookStateMap.delete(this.lastPromptId);
       this.lastPromptId = prompt_id;
       this.currentSequenceModel = null;
+      this.promptTurnCount = 0;
+      this.initialPromptTurns = turns;
+    }
+
+    this.promptTurnCount++;
+
+    const configMax =
+      this.config.getMaxPromptTurns() > 0
+        ? this.config.getMaxPromptTurns()
+        : 15; // default to 15 recursive turns per single user request
+
+    const maxAllowedTurns =
+      this.initialPromptTurns !== undefined &&
+      this.initialPromptTurns !== MAX_TURNS
+        ? this.initialPromptTurns
+        : configMax;
+
+    if (this.promptTurnCount > maxAllowedTurns) {
+      yield { type: GeminiEventType.MaxPromptTurns };
+      return new Turn(this.getChat(), prompt_id);
     }
 
     if (hooksEnabled && messageBus) {

@@ -236,6 +236,7 @@ describe('Gemini Client (client.ts)', () => {
       getWorkingDir: vi.fn().mockReturnValue('/test/dir'),
       getFileService: vi.fn().mockReturnValue(fileService),
       getMaxSessionTurns: vi.fn().mockReturnValue(0),
+      getMaxPromptTurns: vi.fn().mockReturnValue(15),
       getQuotaErrorOccurred: vi.fn().mockReturnValue(false),
       setQuotaErrorOccurred: vi.fn(),
       getNoBrowser: vi.fn().mockReturnValue(false),
@@ -1495,6 +1496,205 @@ ${JSON.stringify(
       // the loop should stop at MAX_TURNS (100)
       expect(callCount).toBeLessThanOrEqual(100); // Should not exceed MAX_TURNS
       expect(eventCount).toBeLessThanOrEqual(200); // Should have reasonable number of events
+    });
+
+    it('should limit recursive turns per single prompt_id to default 15 and respect custom limit if configured', async () => {
+      // Arrange
+      const { checkNextSpeaker } = await import(
+        '../utils/nextSpeakerChecker.js'
+      );
+      vi.mocked(checkNextSpeaker).mockResolvedValue(null);
+
+      const mockStream = (async function* () {
+        yield { type: 'content', value: 'Hello' };
+      })();
+      mockTurnRunFn.mockReturnValue(mockStream);
+
+      const mockChat: Partial<GeminiChat> = {
+        addHistory: vi.fn(),
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      // 1. With default maxPromptTurns = 15, the recursive limit should be 15.
+      vi.spyOn(client['config'], 'getMaxPromptTurns').mockReturnValue(15);
+
+      // Run 15 recursive turns on the same prompt_id
+      for (let i = 0; i < 15; i++) {
+        const stream = client.sendMessageStream(
+          [{ text: 'Hi' }],
+          new AbortController().signal,
+          'prompt-id-recursive',
+        );
+        const events = [];
+        for await (const event of stream) {
+          events.push(event);
+        }
+        expect(events).not.toContainEqual({
+          type: GeminiEventType.MaxPromptTurns,
+        });
+      }
+
+      // The 16th call on the same prompt_id should exceed the default limit of 15
+      const streamExceeded = client.sendMessageStream(
+        [{ text: 'Hi' }],
+        new AbortController().signal,
+        'prompt-id-recursive',
+      );
+      const eventsExceeded = [];
+      for await (const event of streamExceeded) {
+        eventsExceeded.push(event);
+      }
+      expect(eventsExceeded).toEqual([
+        { type: GeminiEventType.MaxPromptTurns },
+      ]);
+
+      // 2. If prompt_id changes, it should reset the counter and succeed again
+      const streamNewPrompt = client.sendMessageStream(
+        [{ text: 'Hi' }],
+        new AbortController().signal,
+        'prompt-id-new',
+      );
+      const eventsNewPrompt = [];
+      for await (const event of streamNewPrompt) {
+        eventsNewPrompt.push(event);
+      }
+      expect(eventsNewPrompt).not.toContainEqual({
+        type: GeminiEventType.MaxPromptTurns,
+      });
+
+      // 3. If config.maxPromptTurns is custom configured (e.g., to 3), it should respect it.
+      vi.spyOn(client['config'], 'getMaxPromptTurns').mockReturnValue(3);
+      client['sessionTurnCount'] = 0;
+      client['promptTurnCount'] = 0;
+      client['lastPromptId'] = '';
+
+      for (let i = 0; i < 3; i++) {
+        const stream = client.sendMessageStream(
+          [{ text: 'Hi' }],
+          new AbortController().signal,
+          'prompt-id-custom',
+        );
+        const events = [];
+        for await (const event of stream) {
+          events.push(event);
+        }
+        expect(events).not.toContainEqual({
+          type: GeminiEventType.MaxPromptTurns,
+        });
+      }
+
+      // The 4th call on prompt-id-custom should be blocked because limit is 3
+      const streamCustomExceeded = client.sendMessageStream(
+        [{ text: 'Hi' }],
+        new AbortController().signal,
+        'prompt-id-custom',
+      );
+      const eventsCustomExceeded = [];
+      for await (const event of streamCustomExceeded) {
+        eventsCustomExceeded.push(event);
+      }
+      expect(eventsCustomExceeded).toEqual([
+        { type: GeminiEventType.MaxPromptTurns },
+      ]);
+    });
+
+    it('should cooperate with explicitly requested custom turns budget', async () => {
+      // Arrange
+      const mockStream = (async function* () {
+        yield { type: 'content', value: 'Hello' };
+      })();
+      mockTurnRunFn.mockReturnValue(mockStream);
+
+      const mockChat: Partial<GeminiChat> = {
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      // Default maxPromptTurns is 15
+      vi.spyOn(client['config'], 'getMaxPromptTurns').mockReturnValue(15);
+      client['sessionTurnCount'] = 0;
+      client['promptTurnCount'] = 0;
+      client['lastPromptId'] = '';
+
+      // Run with custom budget: 5 turns
+      const customTurnsBudget = 5;
+
+      // First 5 recursive calls on the same prompt-id should succeed
+      for (let i = 0; i < customTurnsBudget; i++) {
+        const stream = client.sendMessageStream(
+          [{ text: 'Hi' }],
+          new AbortController().signal,
+          'prompt-id-cooperative',
+          customTurnsBudget,
+        );
+        const events = [];
+        for await (const event of stream) {
+          events.push(event);
+        }
+        expect(events).not.toContainEqual({
+          type: GeminiEventType.MaxPromptTurns,
+        });
+      }
+
+      // The 6th call should exceed the custom budget of 5 turns even though the default is 15
+      const streamExceeded = client.sendMessageStream(
+        [{ text: 'Hi' }],
+        new AbortController().signal,
+        'prompt-id-cooperative',
+        customTurnsBudget,
+      );
+      const eventsExceeded = [];
+      for await (const event of streamExceeded) {
+        eventsExceeded.push(event);
+      }
+      expect(eventsExceeded).toEqual([
+        { type: GeminiEventType.MaxPromptTurns },
+      ]);
+    });
+
+    it('should cooperate with explicitly requested larger turns budget', async () => {
+      // Arrange
+      const mockStream = (async function* () {
+        yield { type: 'content', value: 'Hello' };
+      })();
+      mockTurnRunFn.mockReturnValue(mockStream);
+
+      const mockChat: Partial<GeminiChat> = {
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      // Default maxPromptTurns is 15, but we explicitly pass 20 turns
+      vi.spyOn(client['config'], 'getMaxPromptTurns').mockReturnValue(15);
+      client['sessionTurnCount'] = 0;
+      client['promptTurnCount'] = 0;
+      client['lastPromptId'] = '';
+
+      const customTurnsBudget = 20;
+
+      // Run 18 recursive calls on the same prompt-id (exceeding default of 15 but within 20)
+      for (let i = 0; i < 18; i++) {
+        const stream = client.sendMessageStream(
+          [{ text: 'Hi' }],
+          new AbortController().signal,
+          'prompt-id-cooperative-large',
+          customTurnsBudget,
+        );
+        const events = [];
+        for await (const event of stream) {
+          events.push(event);
+        }
+        expect(events).not.toContainEqual({
+          type: GeminiEventType.MaxPromptTurns,
+        });
+      }
     });
 
     it('should yield ContextWindowWillOverflow when the context window is about to overflow', async () => {
@@ -3023,7 +3223,7 @@ ${JSON.stringify(
         // Assert
         // Should NOT trigger recovery because boundedTurns would reach 0
         expect(events).toContainEqual({
-          type: GeminiEventType.MaxSessionTurns,
+          type: GeminiEventType.MaxPromptTurns,
         });
         expect(sendMessageStreamSpy).toHaveBeenCalledTimes(1);
       });
